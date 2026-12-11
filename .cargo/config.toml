@@ -1,0 +1,9 @@
+# Environment fixes for building on this host (same recipe as the sxgc
+# experiment area): Guix GCC/glibc for linking, GNU ld instead of lld.
+[target.'cfg(all(unix, target_arch = "x86_64"))']
+rustflags = [
+  "-C", "linker=/home/salehi/.guix-profile/bin/g++",
+  "-C", "link-arg=-Wl,--dynamic-linker=/gnu/store/ln6hxqjvz6m9gdd9s97pivlqck7hzs99-glibc-2.35/lib/ld-linux-x86-64.so.2",
+  "-C", "link-arg=-Wl,-rpath,/gnu/store/ln6hxqjvz6m9gdd9s97pivlqck7hzs99-glibc-2.35/lib:/gnu/store/m57d52krll9vlzmc0cqfg6dwn7n0p52j-gcc-13.2.0-lib/lib",
+  "-C", "linker-features=-lld",
+]

@@ -1,2 +1,4 @@
 /target
 .aider*
+__pycache__/
+*.pyc

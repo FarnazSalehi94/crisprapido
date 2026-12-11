@@ -1,10 +1,31 @@
-//! Experimental adapter for the separately built Columba prototype.
+//! Experimental adapter for the separately built PAM-search prototype.
+//! Two variants share this code path:
+//!   - columba prototype: run_snapshot.py over a Columba vanilla index
+//!   - sxgc backend:      run_snapshot_sxgc.py over an sxgc SXI2 pair bound
+//!     by sxgc_binding.py (--index names the sxgc binding prefix)
 use crate::columba::ColumbaQuery;
 use crate::{Args, Hit};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+
+/// The snapshot runner script for a backend, resolved at build time.
+fn runner_python_env(backend: &str) -> &'static str {
+    // The interpreter env var is read at BUILD time (option_env!), so the
+    // backend dispatch happens at compile time through this const selection.
+    match backend {
+        "sxgc" => "CRISPR_SXGC_PYTHON",
+        _ => "CRISPR_PAM_PYTHON",
+    }
+}
+
+fn runner_script(backend: &str) -> &'static str {
+    match backend {
+        "sxgc" => "/research/pam_anchored_poc/integration/run_snapshot_sxgc.py",
+        _ => "/research/pam_anchored_poc/integration/run_snapshot.py",
+    }
+}
 
 pub(crate) fn search(
     args: &Args,
@@ -55,16 +76,25 @@ pub(crate) fn search(
             return Err("duplicate guide ID".into());
         }
     }
-    let python = option_env!("CRISPR_PAM_PYTHON").unwrap_or("/usr/bin/python3");
+    let backend = args.search_backend.as_str();
+    let (runner_env, runner_script) = match backend {
+        "pam-anchored" | "sxgc" => (runner_python_env(backend), runner_script(backend)),
+        other => return Err(format!("unsupported search backend: {other}")),
+    };
+    let python = if runner_env == "CRISPR_SXGC_PYTHON" {
+        option_env!("CRISPR_SXGC_PYTHON").unwrap_or("/usr/bin/python3")
+    } else {
+        option_env!("CRISPR_PAM_PYTHON").unwrap_or("/usr/bin/python3")
+    };
     if !std::path::Path::new(python).is_absolute() {
-        return Err("CRISPR_PAM_PYTHON must be an absolute build-time path".into());
+        return Err(format!(
+            "{} must be an absolute build-time path",
+            runner_env
+        ));
     }
     let mut child = Command::new(python)
         .arg("-I")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/research/pam_anchored_poc/integration/run_snapshot.py"
-        ))
+        .arg(format!("{}{}", env!("CARGO_MANIFEST_DIR"), runner_script))
         .args(["--binary"])
         .arg(binary)
         .arg("--reference")
