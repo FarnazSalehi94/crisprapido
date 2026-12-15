@@ -918,3 +918,68 @@ Through the integrated CRISPRapido binary on both backends, same limits (m=5 b=1
 
 - The materialized columns cost memory: for the 2 Mb container the overlay is a few tens of MB (4 symbols × runs × 4 B ≈ 19 MB + heads/lens ≈ 6 MB). At 3 Gb that would be ~28 GB — over the cap, so the fallback (superblock path) engages and the speed profile changes. The right long-term allocation for human-scale single genomes is a middle setting (e.g. per-run counts for one or two symbols, or denser superblocks), to be chosen with real data in the performance stage.
 - These numbers are one host, one fixture class, zero-hit dominant; they are NOT the promised performance evaluation, and no comparison against Columba RLC has been run yet.
+## Addendum M — Roadmap pivot: sxgc preserved as backup; Movi investigation started (2026-12-15)
+
+Per PI decision, the sxgc backend is paused and preserved; the active track
+is now a Movi (v2.0.0, GPL-3.0, github.com/mohsenzakeri/Movi @ 9bc0acc)
+integration investigation for pangenome-scale CRISPRapido.
+
+### 1. sxgc preservation (complete)
+
+- Integration branch `sxgc-backend-integration` pushed to GitHub
+  (FarnazSalehi94/crisprapido): commits c975327 (backend + runner + binding),
+  4483b9c (docs), a131748 (materialized overlay + 96-guide differential),
+  11e7bc6 (full report, resume guide, reproducible scripts incl. vendorize.py,
+  provenance, key result TSVs, pinned binaries).
+- Experiment area `experiments/sxgc_adapter_001/` intact on the cluster
+  (source snapshot, sxlib, poc, fixtures, results, logs).
+- Resume guide: `crisprapido-sxgc-integration/docs/sxgc-backend/
+  PRESERVATION_AND_RESUME.md` (clone → build → re-run validation chain).
+- All validated results and indexes untouched on the cluster.
+- Verified: the remote branch contains the report, scripts, pinned binaries,
+  and docs needed to rebuild and re-validate from scratch.
+
+### 2. Movi investigation (started, no implementation)
+
+New area `experiments/movi_adapter_001/`:
+- `notes/source-scan.md` — Movi source scan (bidirectional extension EXISTS:
+  extend_bidirectional/extend_left/extend_right over MoveBiInterval; O(1)-ish
+  LF_move; thresholds = O(1)-ish interval update; ftab seed table; sampled SA
+  via build-SA at configurable rate; per-run doc ids + Movi Color doc sets;
+  separators mode for multi-doc indexes; mmap load; OpenMP query). Also:
+  Movi has NO approximate matching — the search algorithm must come from
+  Columba in either architecture. N handling: --ignore-illegal-chars
+  substitutes 'A' (differs from Columba's random substitution) — our
+  pre-substitution policy avoids parity issues.
+- `notes/ARCHITECTURES.md` — analysis of both candidate architectures:
+  A = MoviIndex : IndexInterface adapter inside Columba (search strategies
+  are index-agnostic; large virtual surface; medium risk);
+  B = standalone POC re-hosting the PAM-anchored DFS over MoveBiInterval
+  (same shape as the validated sxgc POC; lowest risk; reuses our differential
+  harness). Preliminary verdict: start with B, keep A as the end-state
+  follow-on — pending index inspection and a fixture benchmark.
+- `notes/index-inventory.md` — HPRCv2 Movi index (Zenodo 19919863,
+  466 haplotypes, regular-thresholds) NOT yet inspected; must verify mode,
+  separators, SA presence, version, size before relying on it.
+- `notes/ROADMAP.md` — phased plan (facts → POC correctness → pangenome
+  pilot with authorization → decision), with guardrails unchanged.
+
+### 3. Evaluation criteria per the PI's list
+
+- Bidirectional: Movi native (verified in source) — compatible.
+- Mismatches/bulges: carried by the search layer (Columba semantics), as in
+  both prior POCs — compatible by construction, to be proven by the same
+  differential TSV chain.
+- Rank/extend/locate: LF_move + thresholds (fast); locate via sampled SA
+  (rate 100 default; build-SA step) — sufficient for off-target densities.
+- Positional sampling: configurable; tradeoff documented; default fine.
+- Coordinates/assembly identity: doc_offsets + doc_ids (+ colors) recover
+  both, provided the index was built with them or colors added post-hoc;
+  sample-name preservation to be verified (the sxgc AGC path dropped names).
+- Existing HPRCv2 index: exists and is distributed; inspection pending.
+- Complexity: B ≈ effort of the sxgc POC (proven); A ≈ 1–2 kloc adapter +
+  refactor risk. Neither assumes superiority — Phase 0/1 facts will decide.
+- Performance: to be measured on the 2 Mb fixture first (vs sxgc 3.4 s and
+  Columba 1.28 s per guide), then end-to-end at pangenome scale in Phase 2.
+
+No implementation has started; awaiting review of the roadmap.
