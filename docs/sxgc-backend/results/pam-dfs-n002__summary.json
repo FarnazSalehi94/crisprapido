@@ -1,0 +1,14 @@
+{
+  "status": "PASS",
+  "tag": "n-002",
+  "search_gate": {
+    "search_gate": "PASS",
+    "patterns": 68
+  },
+  "dfs_states": 7645,
+  "dfs_anchors": 2,
+  "oracle_anchors": 2,
+  "missing": [],
+  "extra": [],
+  "differing": []
+}

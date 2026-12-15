@@ -1,0 +1,10 @@
+{
+  "status": "PASS",
+  "poc_tsv": "results/poc-001/poc.tsv",
+  "dfs_tag": "001",
+  "poc_anchors": 10,
+  "dfs_anchors": 10,
+  "missing": [],
+  "extra": [],
+  "differing": []
+}

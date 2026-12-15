@@ -1,0 +1,17 @@
+{
+  "created_utc": "2026-12-09T15:11:57.943158+00:00",
+  "source_method": "git archive; selected xsa and agc2flat paths; no production source edits",
+  "revisions": {
+    "sxgc": "7adbafb311a54c9eff1a4a7b487aa782c3517548",
+    "columba": "edcc7ce2a1e28ded6784a44afbd8b9348a4805ad",
+    "crisprapido": "d1f43123d956b461534880bfd070b06c69b40271"
+  },
+  "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cpu": 0,
+  "constraints": {
+    "jobs": 1,
+    "address_space_bytes": 4294967296,
+    "build_wall_seconds": 480,
+    "scope": "tiny disposable fixtures only; no existing index or Brunello changes"
+  }
+}

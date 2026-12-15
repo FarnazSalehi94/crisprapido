@@ -1,0 +1,14 @@
+{
+  "status": "PASS",
+  "guide": "GAGTCCGAGCAGAAGAAGAA",
+  "pam": "GG",
+  "maxmm": 5,
+  "maxgap": 2,
+  "fraction": 0.0,
+  "dfs_states": 9521,
+  "dfs_anchors": 10,
+  "oracle_anchors": 10,
+  "missing": [],
+  "extra": [],
+  "differing": []
+}

@@ -1,0 +1,11 @@
+guide	contig	strand	start	end	anchor	pam	cigar	mismatches	inserted_guide_bases	deleted_guide_bases	bulge_events	match_count	match_fraction
+guide	sampleA_hap1_chr1	+	32	52	52	AGG	20=	0	0	0	0	20	1
+guide	sampleB_hap1_chr1	+	32	52	52	AGG	20=	0	0	0	0	20	1
+guide	sampleC_hap1_chr1	+	45	64	64	AGG	1I19=	0	1	0	1	19	0.95
+guide	sampleD_hap2_chr2	+	35	54	54	TGG	9=1I10=	0	1	0	1	19	0.95
+guide	sampleA_hap1_chr1	-	77	98	77	GGG	18=1D2=	0	0	1	1	20	1
+guide	sampleA_hap1_chr1	-	78	98	78	AGG	20=	0	0	0	0	20	1
+guide	sampleB_hap1_chr1	-	77	98	77	GGG	18=1D2=	0	0	1	1	20	1
+guide	sampleB_hap1_chr1	-	78	98	78	AGG	20=	0	0	0	0	20	1
+guide	sampleC_hap1_chr1	-	89	110	89	GGG	18=1D2=	0	0	1	1	20	1
+guide	sampleC_hap1_chr1	-	90	110	90	AGG	20=	0	0	0	0	20	1

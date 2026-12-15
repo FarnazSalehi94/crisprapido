@@ -1,0 +1,41 @@
+{
+  "status": "PASS",
+  "binary": "/moosefs/salehi/CRISPRapido_sxgc/experiments/sxgc_adapter_001/xsa-pinned",
+  "binary_sha256": "30ca31a095c78a1fb4b30327ea21b56f604733494eb0b3e15288ec30b04edbd4",
+  "fixture_sha256": "6b4f2962c6e617361600ce1c4ebab64acb5ae97a04db05716f2f9d9968b14e3b",
+  "checks": [
+    {
+      "orientation": "forward",
+      "mode": "within_document",
+      "patterns": 378,
+      "occurrences": 2058,
+      "index_sha256": "34f0378f18228c97137e812ee1c0d5b92bedb873d185636edec2c9d79fc8ecab",
+      "passed": true
+    },
+    {
+      "orientation": "forward",
+      "mode": "cross_document",
+      "patterns": 378,
+      "occurrences": 2081,
+      "index_sha256": "34f0378f18228c97137e812ee1c0d5b92bedb873d185636edec2c9d79fc8ecab",
+      "passed": true
+    },
+    {
+      "orientation": "reverse",
+      "mode": "within_document",
+      "patterns": 378,
+      "occurrences": 2058,
+      "index_sha256": "b181afe683d8fffe432a3684ed64d4bfbbf4e45cb5b4c9e17c50e823b05f6f20",
+      "passed": true
+    },
+    {
+      "orientation": "reverse",
+      "mode": "cross_document",
+      "patterns": 378,
+      "occurrences": 2081,
+      "index_sha256": "b181afe683d8fffe432a3684ed64d4bfbbf4e45cb5b4c9e17c50e823b05f6f20",
+      "passed": true
+    }
+  ],
+  "scope": "public exact search/locate and reversal; not approximate-search equivalence"
+}
