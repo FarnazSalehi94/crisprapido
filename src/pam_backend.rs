@@ -1,8 +1,10 @@
 //! Experimental adapter for the separately built PAM-search prototype.
-//! Two variants share this code path:
+//! Three variants share this code path:
 //!   - columba prototype: run_snapshot.py over a Columba vanilla index
 //!   - sxgc backend:      run_snapshot_sxgc.py over an sxgc SXI2 pair bound
 //!     by sxgc_binding.py (--index names the sxgc binding prefix)
+//!   - movi backend:      run_snapshot_movi.py over a bound Movi index pair
+//!     (forward + reversed corpus) built by build_movi_index.sh
 use crate::columba::ColumbaQuery;
 use crate::{Args, Hit};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +18,7 @@ fn runner_python_env(backend: &str) -> &'static str {
     // backend dispatch happens at compile time through this const selection.
     match backend {
         "sxgc" => "CRISPR_SXGC_PYTHON",
+        "movi" => "CRISPR_MOVI_PYTHON",
         _ => "CRISPR_PAM_PYTHON",
     }
 }
@@ -23,6 +26,7 @@ fn runner_python_env(backend: &str) -> &'static str {
 fn runner_script(backend: &str) -> &'static str {
     match backend {
         "sxgc" => "/research/pam_anchored_poc/integration/run_snapshot_sxgc.py",
+        "movi" => "/research/pam_anchored_poc/integration/run_snapshot_movi.py",
         _ => "/research/pam_anchored_poc/integration/run_snapshot.py",
     }
 }
@@ -78,13 +82,19 @@ pub(crate) fn search(
     }
     let backend = args.search_backend.as_str();
     let (runner_env, runner_script) = match backend {
-        "pam-anchored" | "sxgc" => (runner_python_env(backend), runner_script(backend)),
+        "pam-anchored" | "sxgc" | "movi" => {
+            (runner_python_env(backend), runner_script(backend))
+        }
         other => return Err(format!("unsupported search backend: {other}")),
     };
-    let python = if runner_env == "CRISPR_SXGC_PYTHON" {
-        option_env!("CRISPR_SXGC_PYTHON").unwrap_or("/usr/bin/python3")
-    } else {
-        option_env!("CRISPR_PAM_PYTHON").unwrap_or("/usr/bin/python3")
+    let python = match runner_env {
+        "CRISPR_SXGC_PYTHON" => {
+            option_env!("CRISPR_SXGC_PYTHON").unwrap_or("/usr/bin/python3")
+        }
+        "CRISPR_MOVI_PYTHON" => {
+            option_env!("CRISPR_MOVI_PYTHON").unwrap_or("/usr/bin/python3")
+        }
+        _ => option_env!("CRISPR_PAM_PYTHON").unwrap_or("/usr/bin/python3"),
     };
     if !std::path::Path::new(python).is_absolute() {
         return Err(format!(

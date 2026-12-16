@@ -54,3 +54,28 @@ selection, CFD scoring and reporting are UNCHANGED.
 - 3-guide batch: PAF identical (20 rows each).
 - Search core: differential vs the real Columba poc.cpp binary PASS on
   4 parameter settings + N-adjacency fixture (see first_report.md).
+
+## Movi backend (--search-backend movi)
+
+Third experimental backend (branch movi-backend-integration): the PAM-anchored
+DFS over a pair of Movi 2.0.0 move-structure indexes (forward + per-record
+reversed substituted corpus), built by
+`research/pam_anchored_poc/integration/build_movi_index.sh`:
+
+    bash research/pam_anchored_poc/integration/build_movi_index.sh REF.fa PREFIX [MOVI_BUILD_DIR]
+
+produces `PREFIX.movi-subst.bin`, `PREFIX.movifw.tar`, `PREFIX.movirev.tar`,
+`PREFIX.crispr-movi-binding.json`. The N-substitution policy is identical to
+the sxgc backend (minstd_rand(42); verified byte-identical). The runner
+(`run_snapshot_movi.py`) verifies the binding before AND after the search,
+unpacks the two indexes read-only into a private snapshot, and appends
+target/length columns exactly like the other runners.
+
+The search binary is `poc_movi_bin` (experiments/movi_adapter_001 build; copy
+committed as research/pam_anchored_poc/poc_movi_bin). Runtime env:
+CRISPR_MOVI_PYTHON must point to the runner interpreter (build-time).
+
+Validated: tiny fixture, N-adjacency fixture, 2 Mb single guide (DFS states
+exactly equal to the sxgc and Columba paths), 2 Mb 96-guide batch (POC TSVs
+byte-identical to poc_sxgc; end-to-end PAF byte-identical between the sxgc
+and movi backends). See experiments/movi_adapter_001/README.md.

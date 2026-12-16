@@ -115,8 +115,9 @@ pub(crate) struct Args {
     no_filter: bool,
 
     /// Search backend: existing Columba/WFA2 (default), PAM-anchored
-    /// (Columba prototype index), or sxgc (compressed SXI2 pair)
-    #[arg(long, value_parser = ["columba-wfa2", "pam-anchored", "sxgc"], default_value = "columba-wfa2")]
+    /// (Columba prototype index), sxgc (compressed SXI2 pair), or movi
+    /// (Movi move-structure pair)
+    #[arg(long, value_parser = ["columba-wfa2", "pam-anchored", "sxgc", "movi"], default_value = "columba-wfa2")]
     search_backend: String,
 
     /// Separately built experimental PAM search executable
@@ -215,7 +216,7 @@ fn main() {
         }]
     };
 
-    if matches!(args.search_backend.as_str(), "pam-anchored" | "sxgc") {
+    if matches!(args.search_backend.as_str(), "pam-anchored" | "sxgc" | "movi") {
         let mut hits = pam_backend::search(&args, &queries).unwrap_or_else(|e| {
             eprintln!("{}", e);
             std::process::exit(1);
@@ -239,7 +240,7 @@ fn main() {
         return;
     }
     if args.pam_search_bin.is_some() {
-        eprintln!("--pam-search-bin requires --search-backend pam-anchored or sxgc");
+        eprintln!("--pam-search-bin requires --search-backend pam-anchored, sxgc, or movi");
         std::process::exit(2);
     }
 
