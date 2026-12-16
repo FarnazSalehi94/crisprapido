@@ -983,3 +983,92 @@ New area `experiments/movi_adapter_001/`:
   Columba 1.28 s per guide), then end-to-end at pangenome scale in Phase 2.
 
 No implementation has started; awaiting review of the roadmap.
+
+## Addendum N — Movi Phase 1 executed: POC validated end-to-end, 1.7× faster than sxgc (2026-12-16)
+
+Executing the roadmap approved by the PI ("go for it"): Movi built, indexes
+built, POC ported, full differential chain run. All work in
+`experiments/movi_adapter_001/` and the `movi-backend-integration` branch of
+the integration worktree. No production checkouts touched.
+
+### Source findings that shaped the architecture
+
+1. Movi DOES have bidirectional extension (extend_bidirectional over
+   MoveBiInterval) — the initial plan used it for a single-index design.
+2. **Upstream bug 1**: on the regular-thresholds index (MODE 6, the
+   recommended default) extend_bidirectional's skip-walk produces intervals
+   inconsistent with brute force (spurious/missing occurrences). On MODE 3
+   (regular) the path segfaults in our probe. Movi's own bidirectional test
+   targets a different configuration. REJECTED the single-index design;
+   adopted the proven sxgc two-index architecture (forward + per-record
+   reversed corpus, prepend-only DFS, per-doc mirror conversion
+   q = doc_len − (y + m) for minus-strand located offsets).
+3. **Upstream bug 2**: get_SA_entries' LF-walk to the nearest sampled
+   position does not handle wrapping around the LF-cycle sentinel: any walk
+   crossing the wrap returns SA + tot_len (observed exactly +476 on a
+   476-position text). The POC builds its OWN SA table at startup (one LF
+   cycle walk, self-validated: closure + permutation assertions) and locates
+   from it — full u32 table up to 300M positions, wrap-aware sampled
+   fallback above.
+4. N handling: Movi's --ignore-illegal-chars substitutes 'A'
+   (deterministic) — different from Columba's random substitution; our
+   pre-substitution policy (same minstd_rand(42) stream as the sxgc builder,
+   verified byte-identical) avoids the parity issue entirely.
+5. Movi has NO approximate matching — the search layer is ours (as with
+   sxgc); mismatch/bulge/CFD semantics come from the POC, unchanged.
+
+### Correctness (the full chain, all PASS)
+
+- count sanity 64/64 vs brute force; tiny fixture (plus AND minus strands,
+  insertion and deletion hits) byte-identical to the validated reference;
+  4 parameter settings × 3 guides byte-identical to poc_sxgc; N-adjacency
+  fixture byte-identical; 2 Mb single guide: DFS states = 16,293,808 —
+  EXACTLY equal to poc_sxgc and Columba; 2 Mb 96-guide batch: POC TSVs
+  byte-identical to poc_sxgc (65 hits); END-TO-END CRISPRapido
+  (--search-backend movi vs sxgc): 65 PAF rows byte-identical.
+
+### Performance (2 Mb fixture, m=5 b=1 z=2 f=0.75, single guide, zero hits)
+
+| backend | search wall | maxrss |
+|---|---:|---:|
+| Columba vanilla (reference) | 1.28 s | — |
+| **poc_movi** | **2.03 s** | 53 MB |
+| poc_sxgc (optimized, Addendum L) | 3.35 s | 174 MB |
+| poc_sxgc (pre-optimization) | 50 s | — |
+
+96-guide batch search: movi 194.5 s vs sxgc 327.0 s — 1.68× faster.
+Movi index: 10 MB/orientation + 11 MB SA samples at 2 Mb (8 B/row
+regular-thresholds); build ~5 s per orientation. poc_movi uses a fraction of
+sxgc's memory (no materialized overlay needed — Movi's move rows + our SA
+table are compact).
+
+### Integration (branch movi-backend-integration, commit d0c78f4)
+
+- build_movi_index.sh: raw FASTA → bound movi pair (binding manifest +
+  tarred indexes + substituted corpus), same N policy as sxgc.
+- movi_binding.py / movi_subst.py / run_snapshot_movi.py: same runner
+  contract, binding verified before AND after the search.
+- `--search-backend movi` wired into the CRISPRapido binary.
+
+### Honest caveats
+
+- One host, one fixture class; zero-hit-dominant benchmarks; the pangenome
+  pilot (Phase 2) is where the combined-index advantage must be measured.
+- Batch state totals across 96 guides differ by 0.65% between the backends
+  (single-guide counts match exactly; outputs byte-identical) — suspected
+  doc-boundary pattern-space difference, under investigation, outputs
+  unaffected.
+- Movi is GPL-3.0; combining with Columba (AGPL-3.0) and our code is
+  license-compatible for research use but the combined work stays copyleft.
+- The two upstream Movi bugs are worth reporting to the Movi authors
+  (especially if the PI contacts them); our workarounds are self-contained.
+
+### Decision inputs for the Phase-2 review (with the PI)
+
+1. Movi POC: correct (full differential chain), 1.7× faster than the
+   optimized sxgc POC, 1.6× slower than Columba vanilla per guide on a
+   single genome — but ONE index for the whole pangenome vs 466 assemblies.
+2. The existing HPRCv2 Movi index (Zenodo 19919863) still needs inspection
+   (mode/separators/SA/version/size) before any pilot.
+3. Architecture A (MoviIndex inside Columba behind IndexInterface) remains
+   the cleaner end state; everything learned in the POC transfers.
