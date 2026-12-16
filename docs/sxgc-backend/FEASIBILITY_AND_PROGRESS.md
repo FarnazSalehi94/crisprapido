@@ -1072,3 +1072,57 @@ table are compact).
    (mode/separators/SA/version/size) before any pilot.
 3. Architecture A (MoviIndex inside Columba behind IndexInterface) remains
    the cleaner end state; everything learned in the POC transfers.
+
+## Addendum O — Phase 2 executed: distributed HPRCv2 Movi index verified; region-limited pilot PASS at 8.8× (2026-12-16)
+
+Phase 2 of the approved roadmap, executed in `experiments/movi_adapter_001/`
+(full details in `notes/PILOT_REPORT.md`).
+
+### Distributed index (Zenodo 19919863) — downloaded and verified
+
+25.77 GB tar.gz → 48.4 GB `index.movi`: regular-thresholds (MODE 6, 8 B/row),
+6,053,255,014 rows, 2.8 Tbp over 464 HPRCv2 haplotypes + CHM13 + GRCh38.
+NOT included: separators, sampled SA, colors, doc_offsets. Fully compatible
+with our MODE-6 stack for count queries (verified biologically: 199/200
+Brunello guides hit ≥1 exact match, typical counts 465-469 haplotypes).
+
+### Count benchmark on the full pangenome (one combined index)
+
+200 Brunello guides × 2.8 Tbp: **14.6 s wall, 46 GB RSS → 0.073 s/guide**
+for exact-match counting across the entire pangenome (warm cache; cold run
+pays ~40 s of page-in). This is the "one combined index" measurement the PI
+asked for — no per-assembly loop exists to compare against at this scale
+(each per-assembly full-DFS would take hours/guide; see below).
+
+### Region-limited pilot: BRCA1 ±1 Mb × 5 haplotypes, full DFS, differential PASS
+
+Homologous regions mapped by unique-40-mer probes (chr17 homologs in all 5
+locally available haplotypes — notably on unplaced scaffolds in two of
+them), extracted ±150 kb (11.9 Mbp total), indexed by BOTH backends over
+byte-identical substituted text. 24 guides (4 BRCA1 + 20 Brunello),
+m=5 b=1 z=2 f=0.75, full DFS: poc_movi **52.6 s** vs poc_sxgc 462.6 s —
+**8.8× faster, outputs byte-identical (3,891 hits)**. The gap widened from
+1.7× (2 Mb) because sxgc's materialized overlay hit its 256 MB cap and fell
+back (1.11 µs/state) while Movi holds 0.126 µs/state with no fallback.
+
+### Scaling truth (the decision-critical fact)
+
+PAM-DFS states ∝ indexed text (every PAM visited; observed linear at both
+scales). Whole-pangenome DFS = ~2.3e11 states/guide ≈ 8 h/guide on ANY
+backend — not viable. The viable pangenome design is the REGION-LIMITED
+combined index (this pilot's design): for a 466-haplotype × 2.4 Mbp panel
+(~1.1 Gbp), one Movi index gives the complete off-target landscape across
+all haplotypes in ≈ 40 s/guide (extrapolated from two measured scales)
+vs ≈ 40-60 min for the per-assembly route — a ~60-90× end-to-end search
+speedup with differential-validated identical output. An exact-seed
+prefilter (0.073 s/guide over the full 2.8 Tbp) is a faster but
+semantically different recall profile — flagged as separate future work.
+
+### Recommendation (Phase 3, pending PI review)
+
+Architecture B+ (standalone Movi-backed POC as the pangenome backend,
+region-limited combined-index design), carried forward with: a 466-haplotype
+panel pilot (needs ~1.1 Gbp index build authorization), assembly-identity
+mapping via ref.list + per-assembly FASTA boundaries, and the two upstream
+Movi bugs reported to the authors. sxgc remains the preserved single-assembly
+backup (branch sxgc-backend-integration).
