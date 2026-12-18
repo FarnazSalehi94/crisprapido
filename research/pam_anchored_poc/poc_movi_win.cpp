@@ -103,13 +103,17 @@ struct OwnSA {
     unsigned long long zero_pos = 0;
 
     void build(MoveStructure& mv, const std::string& cache_path = {}) {
+        // Row starts computed locally: all_p (mv.row_bwt_start) is only
+        // populated by deserialize_sampled_SA, which an index without
+        // ssa.movi lacks.  Costs 8 B/row transiently (48 GB at 6.05e9 rows).
         unsigned long long nrows = mv.num_rows();
-        std::vector<unsigned long long> starts(nrows);
+        std::vector<unsigned long long> starts(nrows + 1);
         unsigned long long acc = 0;
         for (unsigned long long i = 0; i < nrows; ++i) {
             starts[i] = acc;
             acc += mv.get_run_len(i);
         }
+        starts[nrows] = acc;
         tot_len = acc;
         if (!cache_path.empty()) {
             std::ifstream f(cache_path, std::ios::binary);
@@ -140,33 +144,42 @@ struct OwnSA {
                 std::cerr << "ownsa cache unusable; rebuilding\n";
             }
         }
-        std::vector<unsigned int> table(std::min<unsigned long long>(tot_len, ~0u));
-        uint64_t idx = 0, off = 0;
-        unsigned long long sa = tot_len;
-        for (unsigned long long step = 0; step < tot_len; ++step) {
-            --sa;
-            unsigned long long p = starts[idx] + off;
-            if (sa == 0) { zero_row = idx; zero_pos = p; }
-            table[p] = static_cast<unsigned int>(sa);
-            mv.LF_move(off, idx);
-        }
-        if (idx != 0 || off != 0)
-            throw std::runtime_error("LF cycle did not close; index inconsistent");
-        std::vector<char> seen(tot_len, 0);
-        for (auto v : table) {
-            if (v >= tot_len || seen[v])
-                throw std::runtime_error("SA table not a permutation; index inconsistent");
-            seen[v] = 1;
-        }
         if (tot_len <= 4200000000ULL) {
+            // genome scale: full u32 table (4 B/position)
+            std::vector<unsigned int> table(tot_len);
+            uint64_t idx = 0, off = 0;
+            unsigned long long sa = tot_len;
+            for (unsigned long long step = 0; step < tot_len; ++step) {
+                --sa;
+                unsigned long long p = starts[idx] + off;
+                if (sa == 0) { zero_row = idx; zero_pos = p; }
+                table[p] = static_cast<unsigned int>(sa);
+                mv.LF_move(off, idx);
+            }
+            if (idx != 0 || off != 0)
+                throw std::runtime_error("LF cycle did not close; index inconsistent");
             full = true;
             sa_full = std::move(table);
             if (!cache_path.empty()) save(cache_path, true);
             return;
         }
+        // pangenome scale (positions > u32 range; a full table would need
+        // 4 B x tot_len = 11+ TB): collect rate-spaced samples DURING the
+        // single LF-cycle walk, no full table.  Wrap-correct (Movi's own
+        // sampler has the +tot_len wrap bug we documented).
+        uint64_t idx = 0, off = 0;
+        unsigned long long sa = tot_len;
         sample.assign(static_cast<size_t>(tot_len / rate) + 1, 0);
-        for (unsigned long long p = 0; p < tot_len; ++p)
-            if (p % rate == 0) sample[p / rate] = table[p];
+        for (unsigned long long step = 0; step < tot_len; ++step) {
+            --sa;
+            unsigned long long p = starts[idx] + off;
+            if (sa == 0) { zero_row = idx; zero_pos = p; }
+            if (p % rate == 0) sample[p / rate] = sa;
+            mv.LF_move(off, idx);
+        }
+        if (idx != 0 || off != 0)
+            throw std::runtime_error("LF cycle did not close; index inconsistent");
+        full = false;
         if (!cache_path.empty()) save(cache_path, false);
     }
 
@@ -465,6 +478,10 @@ struct WinSearch {
             }
             size_t doc_len = ends[lo] - (lo ? ends[lo - 1] : 0);
             size_t y = p - (lo ? ends[lo - 1] : 0);
+            // skip windows that would extend past the record boundary (see
+            // poc_movi.cpp note; invalid single-document hits)
+            if (strand == '-' &&
+                y + static_cast<size_t>(span) + 3 > doc_len) continue;
             size_t wstart = strand == '+'
                 ? y
                 : doc_len - (y + static_cast<size_t>(span));
@@ -540,6 +557,31 @@ static void load_strand(const std::string& dir, MoveStructure& mv) {
 
 int main(int argc, char** argv) {
     try {
+        // SA-only mode (before argv checks): POC_WIN_SA_ONLY=DIR
+        if (const char* sa_only = getenv("POC_WIN_SA_ONLY")) {
+            MoviOptions opt;
+            opt.set_index_dir(std::string(sa_only)); opt.set_ftab_k(1);
+            opt.set_use_separators(false);
+            MoveStructure mv(&opt);
+            mv.deserialize();
+            {   // the distributed index ships without ssa.movi; we build our
+                // own table, so Movi's sampled SA is optional here
+                std::ifstream ssa(std::string(sa_only) + "/ssa.movi", std::ios::binary);
+                if (ssa) mv.deserialize_sampled_SA();
+                else std::cerr << "no ssa.movi; skipping (OwnSA builds its own)\n";
+            }
+            OwnSA sa;
+            { const char* e = getenv("POC_WIN_SA_RATE"); if (e) sa.rate = atoi(e); }
+            double t0 = now_ns();
+            const char* cache = getenv("POC_WIN_SA_CACHE");
+            std::string cp = cache ? std::string(cache)
+                                   : std::string(sa_only) + "/ownsa.bin";
+            sa.build(mv, cp);
+            std::cerr << "ownsa built: tot_len=" << sa.tot_len
+                      << " full=" << sa.full
+                      << " wall=" << (now_ns() - t0) / 1e9 << "s\n";
+            return 0;
+        }
         if (argc != 8 && argc != 10) {
             std::cerr << "usage: poc_movi_win FW_DIR REV_DIR REF.fa GUIDES.fa "
                          "MAX_MISMATCH MAX_GAP MIN_MATCH_FRACTION "

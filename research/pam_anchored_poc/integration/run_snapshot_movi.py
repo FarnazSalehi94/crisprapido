@@ -11,6 +11,7 @@ this script path and the index suffixes):
   out: header line + rows with '\ttarget\tcontig_length' appended
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,11 +59,17 @@ def main():
                         q.chmod(0o400)
                     elif q.is_dir():
                         q.chmod(0o500)
+        env = dict(os.environ)
+        threads = os.environ.get('CRISPR_MOVI_THREADS')
+        search_env = {k: env[k] for k in env
+                      if k.startswith('POC_WIN_')} if threads else {}
+        if threads:
+            search_env['POC_WIN_THREADS'] = threads
         run = subprocess.run([a.binary, str(root / 'movi-fw'),
                               str(root / 'movi-rev'), str(ref),
                               str(guides), a.mismatches, a.size, a.fraction,
                               a.pam, a.bulges],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, env=search_env or None)
         sys.stderr.write(run.stderr)
         if run.returncode:
             raise RuntimeError('movi PAM search executable failed with status '

@@ -379,6 +379,11 @@ struct Search {
             }
             size_t doc_len = ends[lo] - (lo ? ends[lo - 1] : 0);
             size_t y = p - (lo ? ends[lo - 1] : 0);
+            // A match whose window would extend past the record boundary is
+            // not a valid single-document hit (reachable since the region
+            // extractions shortened some records); skip instead of letting
+            // the mirror conversion underflow.
+            if (strand == '-' && y + static_cast<size_t>(m) > doc_len) continue;
             // Minus strand: the matched string is the reversed image of the
             // true forward window; mirror the offset within the document
             // (same conversion as the sxgc reverse container).
