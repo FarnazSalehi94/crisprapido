@@ -1,0 +1,758 @@
+// Two-phase PAM-anchored search over Movi's move structure.
+//
+// Phase 1 (window discovery): the validated DFS walk, stripped of per-path
+// ops strings, with a visited-state set.  Merging states is SAFE here (unlike
+// candidate-path dedup): a window candidate (contig, wstart, span, ins, del)
+// depends only on the completion of the state (interval, i, mm, ins, del,
+// gap_state, gaplen), never on the prefix path; span and match_count are
+// derivable from (i, ins, del, mm).  Every window the plain DFS can reach is
+// reached (the prunes are unchanged and admissible).
+//
+// Phase 2 (path enumeration): for each discovered window, enumerate ALL
+// alignment paths (I/D placements with the window's |I|=ins, |D|=del; the
+// '='/'X' labels are re-derived by the recheck from the raw FASTA exactly as
+// in the DFS).  The candidate set therefore equals the plain DFS's candidate
+// set exactly, so the representative rule (min by (mm+ins+del, mm, cigar,
+// start)) produces byte-identical output.
+//
+// Phase 3: the unchanged recheck + representative machinery.
+//
+// Usage: poc_movi_win FW_DIR REV_DIR REF.fa GUIDES.fa MAXMM MAXGAP
+//                  MIN_MATCH_FRACTION [PAM MAX_BULGE_EVENTS]
+// Env: POC_WIN_NOSTATS (skip Phase-1 state stats), POC_WIN_TRACE.
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <set>
+#include <unordered_set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include <sys/resource.h>
+#include <sstream>
+#include <thread>
+#include <atomic>
+
+#include "move_structure.hpp"
+#include "move_query.hpp"
+#include "movi_options.hpp"
+
+static double now_ns() {
+    return std::chrono::duration<double, std::nano>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct Seq { std::string name, seq; size_t offset; };
+
+static std::vector<Seq> fasta(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot open FASTA " + path);
+    std::vector<Seq> out; std::string line; size_t offset = 0;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line[0] == '>') {
+            if (!out.empty()) offset += out.back().seq.size();
+            out.push_back({line.substr(1, line.find_first_of(" \t") - 1), "", offset});
+        } else if (!line.empty()) {
+            if (out.empty()) throw std::runtime_error("invalid FASTA");
+            for (char c : line)
+                if (!isspace(static_cast<unsigned char>(c)))
+                    out.back().seq += static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        }
+    }
+    return out;
+}
+
+static char comp(char c) {
+    switch (c) {
+        case 'A': return 'T'; case 'C': return 'G';
+        case 'G': return 'C'; case 'T': return 'A';
+        case 'N': return 'N';
+        default: throw std::runtime_error("guide must be ACGT");
+    }
+}
+
+static std::vector<unsigned long long> doc_ends(const std::string& dir) {
+    std::ifstream f(dir + "/ref.fa.doc_offsets");
+    if (!f) throw std::runtime_error("cannot open " + dir + "/ref.fa.doc_offsets");
+    std::vector<unsigned long long> v;
+    unsigned long long x;
+    while (f >> x) v.push_back(x);
+    if (v.empty()) throw std::runtime_error("empty doc_offsets");
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// OwnSA (identical to poc_movi.cpp; see there for rationale).
+// ---------------------------------------------------------------------------
+struct OwnSA {
+    unsigned rate = 100;
+    bool full = false;
+    std::vector<unsigned int> sa_full;
+    std::vector<unsigned long long> sample;
+    unsigned long long tot_len = 0;
+    uint64_t zero_row = 0;
+    unsigned long long zero_pos = 0;
+
+    void build(MoveStructure& mv, const std::string& cache_path = {}) {
+        unsigned long long nrows = mv.num_rows();
+        std::vector<unsigned long long> starts(nrows);
+        unsigned long long acc = 0;
+        for (unsigned long long i = 0; i < nrows; ++i) {
+            starts[i] = acc;
+            acc += mv.get_run_len(i);
+        }
+        tot_len = acc;
+        if (!cache_path.empty()) {
+            std::ifstream f(cache_path, std::ios::binary);
+            if (f) {
+                char magic[4];
+                unsigned long long h[4] = {0,0,0,0};
+                unsigned int ufull = 0;
+                if (f.read(magic, 4) && std::memcmp(magic, "OSA1", 4) == 0
+                    && f.read(reinterpret_cast<char*>(h), sizeof(h))
+                    && f.read(reinterpret_cast<char*>(&ufull), sizeof(ufull))
+                    && h[0] == tot_len && h[1] == rate) {
+                    zero_row = h[2]; zero_pos = h[3];
+                    if (ufull) {
+                        full = true;
+                        sa_full.resize(tot_len);
+                        f.read(reinterpret_cast<char*>(sa_full.data()),
+                               static_cast<std::streamsize>(tot_len * sizeof(unsigned int)));
+                        if (f) return;
+                        full = false; sa_full.clear();
+                    } else {
+                        sample.assign(static_cast<size_t>(tot_len / rate) + 1, 0);
+                        f.read(reinterpret_cast<char*>(sample.data()),
+                               static_cast<std::streamsize>(sample.size() * sizeof(unsigned long long)));
+                        if (f) return;
+                        sample.clear();
+                    }
+                }
+                std::cerr << "ownsa cache unusable; rebuilding\n";
+            }
+        }
+        std::vector<unsigned int> table(std::min<unsigned long long>(tot_len, ~0u));
+        uint64_t idx = 0, off = 0;
+        unsigned long long sa = tot_len;
+        for (unsigned long long step = 0; step < tot_len; ++step) {
+            --sa;
+            unsigned long long p = starts[idx] + off;
+            if (sa == 0) { zero_row = idx; zero_pos = p; }
+            table[p] = static_cast<unsigned int>(sa);
+            mv.LF_move(off, idx);
+        }
+        if (idx != 0 || off != 0)
+            throw std::runtime_error("LF cycle did not close; index inconsistent");
+        std::vector<char> seen(tot_len, 0);
+        for (auto v : table) {
+            if (v >= tot_len || seen[v])
+                throw std::runtime_error("SA table not a permutation; index inconsistent");
+            seen[v] = 1;
+        }
+        if (tot_len <= 4200000000ULL) {
+            full = true;
+            sa_full = std::move(table);
+            if (!cache_path.empty()) save(cache_path, true);
+            return;
+        }
+        sample.assign(static_cast<size_t>(tot_len / rate) + 1, 0);
+        for (unsigned long long p = 0; p < tot_len; ++p)
+            if (p % rate == 0) sample[p / rate] = table[p];
+        if (!cache_path.empty()) save(cache_path, false);
+    }
+
+    void save(const std::string& path, bool is_full) const {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        unsigned long long h[4] = { tot_len, rate, zero_row, zero_pos };
+        unsigned int ufull = is_full ? 1u : 0u;
+        f.write("OSA1", 4);
+        f.write(reinterpret_cast<const char*>(h), sizeof(h));
+        f.write(reinterpret_cast<const char*>(&ufull), sizeof(ufull));
+        if (is_full)
+            f.write(reinterpret_cast<const char*>(sa_full.data()),
+                    static_cast<std::streamsize>(sa_full.size() * sizeof(unsigned int)));
+        else
+            f.write(reinterpret_cast<const char*>(sample.data()),
+                    static_cast<std::streamsize>(sample.size() * sizeof(unsigned long long)));
+    }
+
+    unsigned long long locate(MoveStructure& mv, uint64_t row, uint64_t off) const {
+        unsigned long long p = mv.row_bwt_start(row) + off;
+        if (full) return sa_full[p];
+        unsigned long long dist = 0;
+        bool wrapped = false;
+        while (p % rate != 0) {
+            if (p == zero_pos) wrapped = true;
+            mv.LF_move(off, row);
+            p = mv.row_bwt_start(row) + off;
+            ++dist;
+            if (dist > 2000000ULL)
+                throw std::runtime_error("SA sample walk exceeded bound");
+        }
+        unsigned long long sa = sample[p / rate] + dist;
+        if (wrapped) sa -= tot_len;
+        return sa;
+    }
+};
+
+struct Hit { std::string guide, contig, cigar, pam; char strand;
+             size_t start, end, anchor; int mm, ins, del, matches; };
+
+static std::string runlen(const std::string& ops) {
+    std::string cigar;
+    for (size_t i = 0; i < ops.size();) {
+        size_t j = i + 1;
+        while (j < ops.size() && ops[j] == ops[i]) ++j;
+        cigar += std::to_string(j - i) + ops[i];
+        i = j;
+    }
+    return cigar;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 machinery: recheck + representative (identical to the DFS POC;
+// wstart = window start in doc coordinates).
+// ---------------------------------------------------------------------------
+struct Judge {
+    std::vector<Seq>& ref;
+    std::string name, guide, requested_pam; char strand;
+    int maxmm; double fraction;
+    long long rechecks = 0;
+    double verify_ns = 0, output_ns = 0;
+    std::map<std::tuple<std::string, char, size_t>, Hit> hits;
+
+    bool fraction_ok(int matches) const {
+        return (float(matches) / float(guide.size()) * 100.0f)
+               >= (float(fraction) * 100.0f);
+    }
+
+    void recheck(size_t contig, size_t wstart, int span, int ins, int del,
+                 const std::string& ops) {
+        ++rechecks;
+        double t0 = now_ns();
+        const Seq& s = ref[contig];
+        do {
+            if (wstart + static_cast<size_t>(span) > s.seq.size()) break;
+            size_t start = wstart, end = wstart + span;
+            size_t anchor = strand == '+' ? end : start;
+            std::string pam;
+            if (strand == '+') {
+                if (end + 3 > s.seq.size()) break;
+                pam = s.seq.substr(end, 3);
+            } else {
+                if (start < 3) break;
+                pam = s.seq.substr(start - 3, 3);
+            }
+            if (pam.find_first_not_of("ACGT") != std::string::npos) break;
+            if (strand == '-') {
+                std::reverse(pam.begin(), pam.end());
+                for (char& c : pam) c = comp(c);
+            }
+            if (pam.size() != 3 || pam[1] != requested_pam[0]
+                || pam[2] != requested_pam[1]
+                || std::string("ACGT").find(pam[0]) == std::string::npos)
+                break;
+            std::string tgt = s.seq.substr(start, span);
+            if (tgt.find_first_not_of("ACGTN") != std::string::npos) break;
+            if (strand == '-') {
+                std::reverse(tgt.begin(), tgt.end());
+                for (char& c : tgt) c = comp(c);
+            }
+            size_t gi = 0, ti = 0; int true_mm = 0, true_matches = 0;
+            bool valid = true; std::string true_ops;
+            for (char op : ops) {
+                if (op == 'I') {
+                    if (gi >= guide.size()) { valid = false; break; }
+                    ++gi; true_ops += 'I';
+                } else if (op == 'D') {
+                    if (ti >= tgt.size()) { valid = false; break; }
+                    ++ti; true_ops += 'D';
+                } else {
+                    if (gi >= guide.size() || ti >= tgt.size()) { valid = false; break; }
+                    bool same = guide[gi] == tgt[ti];
+                    true_ops += same ? '=' : 'X';
+                    true_matches += same ? 1 : 0;
+                    true_mm += same ? 0 : 1;
+                    ++gi; ++ti;
+                }
+            }
+            if (!valid || gi != guide.size() || ti != tgt.size()
+                || true_mm > maxmm || true_matches == 0
+                || !fraction_ok(true_matches))
+                break;
+            Hit h{name, s.name, runlen(true_ops), pam, strand, start, end,
+                  anchor, true_mm, ins, del, true_matches};
+            auto key = std::make_tuple(s.name, strand, anchor);
+            auto it = hits.find(key);
+            bool store = it == hits.end()
+                || std::make_tuple(true_mm + ins + del, true_mm, h.cigar, start)
+                   < std::make_tuple(it->second.mm + it->second.ins + it->second.del,
+                                     it->second.mm, it->second.cigar, it->second.start);
+            if (store) {
+                double to = now_ns();
+                hits[key] = h;
+                output_ns += now_ns() - to;
+            }
+        } while (false);
+        verify_ns += now_ns() - t0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 1: window-discovery DFS with a visited-state set.
+// ---------------------------------------------------------------------------
+static inline uint64_t mix64(uint64_t h, uint64_t x) {
+    h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+struct WinSearch {
+    MoveStructure& mv;
+    const OwnSA& sa;
+    const std::vector<unsigned long long>& ends;
+    Judge& judge;
+    std::string guide; char strand;
+    int maxmm, maxgap;
+
+    long long states = 0, dedup_hits = 0, terminals = 0, cells = 0;
+    double locate_ns = 0, enum_ns = 0;
+    // discovered windows: (contig, wstart, span, ins, del)
+    std::set<std::tuple<size_t, size_t, int, int, int>> windows;
+
+    // Exact-state visited table (open addressing, linear probing).  A
+    // duplicate means the IDENTICAL state was expanded before; no false
+    // drops are possible because the full state is stored and compared.
+    struct Slot { uint64_t a, b, c, d, e; bool used; };
+    std::vector<Slot> table;
+    size_t mask = 0, count = 0;
+    bool use_dedup = true;
+    int dedup_maxi = 1 << 30;   // dedup only for guide index <= this
+
+    void table_init(size_t cap) {
+        size_t c = 1;
+        while (c < cap) c <<= 1;
+        table.assign(c, {0, 0, 0, 0, 0, false});
+        mask = c - 1;
+        count = 0;
+    }
+    void table_grow() {
+        std::vector<Slot> old = std::move(table);
+        table.assign(old.size() * 2, {0, 0, 0, 0, 0, false});
+        mask = table.size() - 1;
+        count = 0;
+        for (auto& s : old)
+            if (s.used) table_insert(s.a, s.b, s.c, s.d, s.e);
+    }
+    // returns true if the state was fresh (and stores it)
+    bool table_insert(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) {
+        if (table.empty()) table_init(1 << 20);
+        if ((count + 1) * 10 >= table.size() * 7) table_grow();
+        uint64_t h = mix64(1469598103934665603ULL, a);
+        h = mix64(h, b); h = mix64(h, c); h = mix64(h, d); h = mix64(h, e);
+        size_t p = static_cast<size_t>(h) & mask;
+        while (true) {
+            Slot& s = table[p];
+            if (!s.used) {
+                s = {a, b, c, d, e, true};
+                ++count;
+                return true;
+            }
+            if (s.a == a && s.b == b && s.c == c && s.d == d && s.e == e)
+                return false;
+            p = (p + 1) & mask;
+        }
+    }
+
+    bool fraction_ok(int matches) const { return judge.fraction_ok(matches); }
+
+    void walk(MoveInterval iv, int i, int mm, int gs, int gl, int ins,
+              int del, int span, int matches) {
+        ++states;
+        if (use_dedup && i <= dedup_maxi) {
+            // span and matches are derivable from (i, ins, del, mm); the
+            // exact tuple (interval, i, mm, ins, del, gs, gl) is stored, so
+            // a "duplicate" is a true duplicate.
+            int glc = gs == 2 ? 0 : gl;
+            uint64_t e = (uint64_t(i + 1) << 56) | (uint64_t(mm) << 48)
+                       | (uint64_t(ins) << 40) | (uint64_t(del) << 32)
+                       | (uint64_t(gs) << 30) | (uint64_t(glc) << 28);
+            if (!table_insert(iv.run_start, iv.offset_start, iv.run_end,
+                              iv.offset_end, e)) {
+                ++dedup_hits;
+                return;
+            }
+        }
+        if (mm > maxmm || !fraction_ok(matches + i + 1)) return;
+        if (i < 0) {
+            emit(iv, span, ins, del);
+            if (gs != 2 && gl < maxgap) {
+                MoveInterval ch[4]; bool present[4];
+                for (int k = 0; k < 4; ++k)
+                    present[k] = extend(iv, "ACGT"[k], &ch[k]);
+                for (int k = 0; k < 4; ++k)
+                    if (present[k])
+                        walk(ch[k], i, mm, 1, gl + 1, ins, del + 1, span + 1,
+                             matches);
+            }
+            return;
+        }
+        MoveInterval ch[4]; bool present[4];
+        for (int k = 0; k < 4; ++k)
+            present[k] = extend(iv, "ACGT"[k], &ch[k]);
+        if (gs != 2 && gl < maxgap) {
+            for (int k = 0; k < 4; ++k)
+                if (present[k])
+                    walk(ch[k], i, mm, 1, gl + 1, ins, del + 1, span + 1,
+                         matches);
+        }
+        if (gs != 2 && gl < maxgap) {
+            walk(iv, i - 1, mm, 1, gl + 1, ins + 1, del, span, matches);
+        }
+        char expected = strand == '+' ? guide[i] : comp(guide[i]);
+        for (int k = 0; k < 4; ++k) {
+            if (present[k]) {
+                char c = "ACGT"[k];
+                int mch = (c != expected) ? 1 : 0;
+                walk(ch[k], i - 1, mm + mch, gs ? 2 : 0, gl, ins, del,
+                     span + 1, matches + !mch);
+            }
+        }
+    }
+
+    bool extend(MoveInterval state, char c, MoveInterval* out) {
+        MoveInterval child = state;
+        if (!mv.backward_search_step(c, child)) return false;
+        *out = child;
+        return true;
+    }
+
+    void emit(const MoveInterval& iv, int span, int ins, int del) {
+        ++terminals;
+        double t0 = now_ns();
+        std::vector<std::pair<unsigned long long, unsigned long long>> cells_v;
+        if (iv.run_start == iv.run_end) {
+            for (auto off = iv.offset_start; off <= iv.offset_end; ++off)
+                cells_v.emplace_back(iv.run_start, off);
+        } else {
+            for (auto off = iv.offset_start; off < mv.get_n(iv.run_start); ++off)
+                cells_v.emplace_back(iv.run_start, off);
+            for (auto k = iv.run_start + 1; k < iv.run_end; ++k)
+                for (auto off = 0; off < mv.get_n(k); ++off)
+                    cells_v.emplace_back(k, off);
+            for (auto off = 0; off <= iv.offset_end; ++off)
+                cells_v.emplace_back(iv.run_end, off);
+        }
+        enum_ns += now_ns() - t0;
+        for (auto& cell : cells_v) {
+            ++cells;
+            double t1 = now_ns();
+            unsigned long long p = sa.locate(mv, cell.first, cell.second);
+            locate_ns += now_ns() - t1;
+            size_t lo = 0, hi = ends.size() - 1;
+            while (lo < hi) {
+                size_t mid = (lo + hi + 1) / 2;
+                if (ends[mid - 1] <= p) lo = mid; else hi = mid - 1;
+            }
+            size_t doc_len = ends[lo] - (lo ? ends[lo - 1] : 0);
+            size_t y = p - (lo ? ends[lo - 1] : 0);
+            size_t wstart = strand == '+'
+                ? y
+                : doc_len - (y + static_cast<size_t>(span));
+            windows.insert({lo, wstart, span, ins, del});
+        }
+    }
+
+    void run(const std::vector<MoveInterval>& seeds) {
+        for (auto& iv : seeds)
+            walk(iv, static_cast<int>(guide.size()) - 1, 0, 0, 0, 0, 0, 0, 0);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 2: enumerate all I/D placements for a window and recheck each.
+// The '=' / 'X' labels are irrelevant (recheck re-derives them), so the
+// hypothesis ops use '=' for every paired column.
+// ---------------------------------------------------------------------------
+// Real Phase-2 implementation (the stub above is unused).
+struct PathEnum {
+    Judge& judge;
+    long long paths = 0;
+
+    // The DFS's gap machine admits at most ONE contiguous I/D run of total
+    // length < maxgap... exactly: the run's length is bounded by maxgap and
+    // once a paired column follows the run, the event is closed forever.
+    // Phase 2 enumerates exactly those patterns.
+    void run(size_t contig, size_t wstart, int span, int ins, int del,
+             int maxgap) {
+        const std::string& guide = judge.guide;
+        int m = static_cast<int>(guide.size());
+        std::string ops;
+        // state: 0 = before event, 1 = in event, 2 = event closed
+        std::function<void(int, int, int, int, int, int)> rec =
+            [&](int gi, int ti, int il, int dl, int st, int rl) {
+            if (gi == m && ti == span) {
+                if (il == 0 && dl == 0) {
+                    ++paths;
+                    judge.recheck(contig, wstart, span, ins, del, ops);
+                }
+                return;
+            }
+            if (m - gi < il) return;
+            if (span - ti < dl) return;
+            // paired column
+            if (gi < m && ti < span) {
+                ops += '=';
+                rec(gi + 1, ti + 1, il, dl, st == 1 ? 2 : st, rl);
+                ops.pop_back();
+            }
+            // gap ops: only before the event or inside it
+            if (st != 2 && rl < maxgap) {
+                if (gi < m && il > 0) {
+                    ops += 'I';
+                    rec(gi + 1, ti, il - 1, dl, 1, rl + 1);
+                    ops.pop_back();
+                }
+                if (ti < span && dl > 0) {
+                    ops += 'D';
+                    rec(gi, ti + 1, il, dl - 1, 1, rl + 1);
+                    ops.pop_back();
+                }
+            }
+        };
+        rec(0, 0, ins, del, 0, 0);
+    }
+};
+
+static void load_strand(const std::string& dir, MoveStructure& mv) {
+    mv.deserialize();
+    mv.deserialize_sampled_SA();
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc != 8 && argc != 10) {
+            std::cerr << "usage: poc_movi_win FW_DIR REV_DIR REF.fa GUIDES.fa "
+                         "MAX_MISMATCH MAX_GAP MIN_MATCH_FRACTION "
+                         "[PAM MAX_BULGE_EVENTS]\n";
+            return 2;
+        }
+        auto number = [](const char* x) {
+            size_t p = 0; int n = std::stoi(x, &p);
+            if (x[p] || n < 0) throw std::runtime_error("limits must be non-negative integers");
+            return n;
+        };
+        int maxmm = number(argv[5]), maxgap = number(argv[6]), maxbulges = argc == 10 ? number(argv[9]) : 1;
+        size_t parsed = 0;
+        double fraction = std::stod(argv[7], &parsed);
+        if (argv[7][parsed] || !(fraction >= 0.0 && fraction <= 1.0))
+            throw std::runtime_error("match fraction must be between 0 and 1");
+        std::string pam = argc == 10 ? argv[8] : "GG";
+        for (char& c : pam) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        if (pam.size() != 2 || pam.find_first_not_of("ACGT") != std::string::npos)
+            throw std::runtime_error("PAM must be exactly two A/C/G/T bases");
+        if (maxbulges > 1) throw std::runtime_error("unsupported maximum bulge events: prototype supports only 0 or 1");
+        if (maxgap > 2) throw std::runtime_error("unsupported maximum bulge size: prototype supports 0, 1 or 2");
+        if (maxbulges == 0) maxgap = 0;
+
+        auto ref = fasta(argv[3]);
+        std::vector<std::pair<std::string, std::string>> guides;
+        {
+            std::ifstream f(argv[4]);
+            if (!f) throw std::runtime_error("cannot open FASTA " + std::string(argv[4]));
+            std::string line, name, seq;
+            while (std::getline(f, line)) {
+                if (!line.empty() && line[0] == '>') {
+                    if (!name.empty()) guides.push_back({name, seq});
+                    name = line.substr(1, line.find_first_of(" \t") - 1);
+                    seq.clear();
+                } else if (!line.empty()) {
+                    for (char c : line)
+                        if (!isspace(static_cast<unsigned char>(c)))
+                            seq += static_cast<char>(toupper(static_cast<unsigned char>(c)));
+                }
+            }
+            if (!name.empty()) guides.push_back({name, seq});
+        }
+        auto endsF = doc_ends(argv[1]);
+        auto endsR = doc_ends(argv[2]);
+        if (endsF.size() != ref.size() || endsR.size() != ref.size())
+            throw std::runtime_error("doc count mismatch vs reference");
+
+        MoviOptions optF, optR;
+        optF.set_index_dir(std::string(argv[1])); optF.set_ftab_k(1);
+        optF.set_use_separators(false);
+        optR.set_index_dir(std::string(argv[2])); optR.set_ftab_k(1);
+        optR.set_use_separators(false);
+        MoveStructure mvF(&optF), mvR(&optR);
+        double t0 = now_ns();
+        load_strand(argv[1], mvF);
+        OwnSA saF; saF.build(mvF, std::string(argv[1]) + "/ownsa.bin");
+        double t1 = now_ns();
+        load_strand(argv[2], mvR);
+        OwnSA saR; saR.build(mvR, std::string(argv[2]) + "/ownsa.bin");
+        double t2 = now_ns();
+        std::cerr << "load: fwd=" << (t1 - t0) / 1e9 << "s rev=" << (t2 - t1) / 1e9 << "s\n";
+
+        bool quiet = getenv("POC_WIN_QUIET") != nullptr;
+        bool noddedup = getenv("POC_WIN_NODEDUP") != nullptr;
+
+        std::cout << "guide\tcontig\tstrand\tstart\tend\tanchor\tpam\tcigar\t"
+                     "mismatches\tinserted_guide_bases\tdeleted_guide_bases\t"
+                     "bulge_events\tmatch_count\tmatch_fraction\n";
+
+        double search_seconds = 0, path_seconds = 0;
+        double tot_locate = 0, tot_enum = 0, tot_verify = 0, tot_output = 0;
+
+        int nthreads = 1;
+        { const char* e = getenv("POC_WIN_THREADS"); if (e) nthreads = std::max(1, atoi(e)); }
+
+        // work items = (guide index, strand); results kept per item so the
+        // output order is deterministic and identical to the serial run.
+        struct ItemResult {
+            long long states = 0, dedup = 0, terminals = 0, cells = 0;
+            long long windows = 0, paths = 0, rechecks = 0;
+            double search_s = 0, path_s = 0, locate_ns = 0, enum_ns = 0;
+            double verify_ns = 0, output_ns = 0;
+            std::vector<Hit> hits;
+            std::vector<std::string> lines;
+        };
+        size_t nitems = guides.size() * 2;
+        std::vector<ItemResult> results(nitems);
+        std::atomic<size_t> next_item(0);
+        std::atomic<long long> tot_states(0), tot_dedup(0), tot_terminals(0), tot_cells(0);
+        std::atomic<long long> tot_windows(0), tot_paths(0), tot_rechecks(0);
+
+        auto worker = [&](size_t thread_idx) {
+            for (;;) {
+                size_t it = next_item.fetch_add(1);
+                if (it >= nitems) break;
+                size_t gidx = it / 2;
+                char strand = (it % 2) ? '-' : '+';
+                auto& g = guides[gidx];
+                MoveStructure& mv = strand == '+' ? mvF : mvR;
+                const OwnSA& sa = strand == '+' ? saF : saR;
+                const auto& ends = strand == '+' ? endsF : endsR;
+
+                Judge judge{ref, g.first, g.second, pam, strand, maxmm, fraction};
+                WinSearch ws{mv, sa, ends, judge, g.second, strand, maxmm, maxgap};
+                ws.use_dedup = !noddedup;
+                { const char* e = getenv("POC_WIN_DEDUP_MAXI"); if (e) ws.dedup_maxi = atoi(e); }
+
+                std::vector<MoveInterval> seeds;
+                for (char n : std::string("ACGT")) {
+                    std::string R;
+                    if (strand == '+') R = std::string(1, n) + pam[0] + pam[1];
+                    else R = std::string(1, comp(n)) + "CC";
+                    MoveQuery mq(R);
+                    int32_t pos = static_cast<int32_t>(R.size()) - 1;
+                    uint64_t match_len = 0;
+                    MoveInterval iv = mv.initialize_backward_search(mq, pos, match_len);
+                    bool ok = !MoveInterval(iv).is_empty();
+                    for (int k = static_cast<int>(R.size()) - 2; ok && k >= 0; --k)
+                        ok = mv.backward_search_step(R[k], iv);
+                    if (ok) seeds.push_back(iv);
+                }
+
+                double st = now_ns();
+                ws.run(seeds);
+                double se = now_ns() - st;
+
+                PathEnum pe{judge};
+                double pt = now_ns();
+                for (auto& w : ws.windows)
+                    pe.run(std::get<0>(w), std::get<1>(w), std::get<2>(w),
+                           std::get<3>(w), std::get<4>(w), maxgap);
+                double pe_s = now_ns() - pt;
+
+                ItemResult& r = results[it];
+                r.states = ws.states; r.dedup = ws.dedup_hits;
+                r.terminals = ws.terminals; r.cells = ws.cells;
+                r.windows = static_cast<long long>(ws.windows.size());
+                r.paths = pe.paths; r.rechecks = judge.rechecks;
+                r.search_s = se / 1e9; r.path_s = pe_s / 1e9;
+                r.locate_ns = ws.locate_ns; r.enum_ns = ws.enum_ns;
+                r.verify_ns = judge.verify_ns; r.output_ns = judge.output_ns;
+                for (auto& kv : judge.hits) {
+                    auto& h = kv.second;
+                    std::string line;
+                    line.reserve(160);
+                    line += h.guide; line += '\t'; line += h.contig; line += '\t';
+                    line += h.strand; line += '\t';
+                    line += std::to_string(h.start); line += '\t';
+                    line += std::to_string(h.end); line += '\t';
+                    line += std::to_string(h.anchor); line += '\t';
+                    line += h.pam; line += '\t'; line += h.cigar; line += '\t';
+                    line += std::to_string(h.mm); line += '\t';
+                    line += std::to_string(h.ins); line += '\t';
+                    line += std::to_string(h.del); line += '\t';
+                    line += (h.ins || h.del) ? "1" : "0"; line += '\t';
+                    line += std::to_string(h.matches); line += '\t';
+                    { std::ostringstream fs; fs << (double(h.matches) / g.second.size());
+                      line += fs.str(); }
+                    r.lines.push_back(std::move(line));
+                }
+                tot_states.fetch_add(ws.states); tot_dedup.fetch_add(ws.dedup_hits);
+                tot_terminals.fetch_add(ws.terminals); tot_cells.fetch_add(ws.cells);
+                tot_windows.fetch_add(static_cast<long long>(ws.windows.size()));
+                tot_paths.fetch_add(pe.paths); tot_rechecks.fetch_add(judge.rechecks);
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int ti = 1; ti < nthreads; ++ti) pool.emplace_back(worker, static_cast<size_t>(ti));
+        worker(0);
+        for (auto& th : pool) th.join();
+
+        // deterministic output in the serial order
+        size_t k = 0;
+        for (auto& g : guides) {
+            for (char strand : std::string("+-")) {
+                ItemResult& r = results[k++];
+                search_seconds += r.search_s; path_seconds += r.path_s;
+                tot_locate += r.locate_ns; tot_enum += r.enum_ns;
+                tot_verify += r.verify_ns; tot_output += r.output_ns;
+                if (!quiet)
+                    std::cerr << "per-guide " << g.first << ' ' << strand
+                              << " states=" << r.states
+                              << " dedup=" << r.dedup
+                              << " terminals=" << r.terminals
+                              << " cells=" << r.cells
+                              << " windows=" << r.windows
+                              << " paths=" << r.paths
+                              << " rechecks=" << r.rechecks
+                              << " hits=" << r.lines.size()
+                              << " search_s=" << r.search_s
+                              << " paths_s=" << r.path_s << '\n';
+                for (auto& line : r.lines) std::cout << line << '\n';
+            }
+        }
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        std::cerr << "states=" << tot_states.load()
+                  << " dedup_skips=" << tot_dedup.load()
+                  << " search_wall_seconds=" << search_seconds
+                  << " terminals=" << tot_terminals.load()
+                  << " cells=" << tot_cells.load()
+                  << " windows=" << tot_windows.load()
+                  << " paths=" << tot_paths.load()
+                  << " rechecks=" << tot_rechecks.load()
+                  << " path_wall_seconds=" << path_seconds
+                  << " locate_s=" << tot_locate / 1e9
+                  << " enum_s=" << tot_enum / 1e9
+                  << " verify_s=" << tot_verify / 1e9
+                  << " out_s=" << tot_output / 1e9
+                  << " maxrss_mb=" << ru.ru_maxrss / 1024 << '\n';
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}
