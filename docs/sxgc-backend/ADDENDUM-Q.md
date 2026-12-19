@@ -123,3 +123,33 @@ N=464 thread walls above are contention-inflated and superseded).
 - run_e2e_compare.sh: per-assembly vs combined end-to-end.
 - run_gN_build.sh: full-genome combined index builds (N=5 running).
 - results/phase3/: all TSVs; logs/: all run logs.
+
+## 7. Full-genome combined N=5 — complete (2026-12-19)
+
+The 15.4 Gbp fw+rev combined index (5 whole haplotypes) finished (build
+2.46 h/strand; index.movi 15.7 GB/strand — sublinear in text, repeats share
+runs). 24 guides, 5/2/1:
+
+| run | states | wall | rows |
+|---|---:|---:|---:|
+| DFS (poc_movi, no dedup), 24 threads | 23,614,148,490 | 230.9 s | 3,803,555 |
+| two-phase (dedup), 1 thread | 10,910,711,009 (1.50e9 skips) | 6,212 s | 3,803,555 |
+
+**Byte-identical outputs.** Two decisive observations:
+
+1. **The DFS state count barely grows with haplotypes at genome scale**:
+   23.0e9 states (1 haplotype, 3.09 Gbp) -> 23.6e9 (5 haplotypes,
+   15.4 Gbp) = **1.026x**.  The FM-index interval ALREADY merges identical
+   contexts across haplotypes, so DFS states track pattern DIVERSITY, not
+   corpus size (states/nt: 7.45 at 3.09 Gbp -> 1.55 at 15.4 Gbp).  The
+   region-panel growth (1.77x at N=464) is an upper-bound-flavored
+   measurement; genome-scale merging is far stronger.  The whole-pangenome
+   projection improves accordingly: ~24-40e9 states/guide for 466
+   haplotypes -> 1-1.7 h/guide single thread -> **4-7 min/guide wall at 24
+   threads** -> the full Brunello library in ~5-9 node-days, exhaustive,
+   byte-identical semantics.
+2. The g5 search crashed repeatedly under MEMORY PRESSURE only (zombie
+   processes from earlier launches; ASAN run clean, EXIT=0, deterministic
+   state counts across runs).  Operational rule: one big search at a time;
+   ~117 GB RSS for the g5 pair (indexes + ssa + SA samples + 15.4 GB raw
+   reference string).

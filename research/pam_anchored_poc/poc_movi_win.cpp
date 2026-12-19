@@ -38,6 +38,10 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <sstream>
 #include <thread>
 #include <atomic>
@@ -102,19 +106,31 @@ struct OwnSA {
     uint64_t zero_row = 0;
     unsigned long long zero_pos = 0;
 
-    void build(MoveStructure& mv, const std::string& cache_path = {}) {
-        // Row starts computed locally: all_p (mv.row_bwt_start) is only
-        // populated by deserialize_sampled_SA, which an index without
-        // ssa.movi lacks.  Costs 8 B/row transiently (48 GB at 6.05e9 rows).
+    void build(MoveStructure& mv, const std::string& cache_path = {},
+               bool have_all_p = false) {
+        // Row starts: prefer the structure's own all_p (populated by
+        // deserialize_sampled_SA when ssa.movi exists); otherwise compute
+        // locally (8 B/row transient; required for ssa-less indexes like
+        // the distributed one).
         unsigned long long nrows = mv.num_rows();
-        std::vector<unsigned long long> starts(nrows + 1);
-        unsigned long long acc = 0;
-        for (unsigned long long i = 0; i < nrows; ++i) {
-            starts[i] = acc;
-            acc += mv.get_run_len(i);
+        std::vector<unsigned long long> local_starts;
+        const unsigned long long* starts_ptr = nullptr;
+        if (have_all_p) {
+            unsigned long long acc = mv.row_bwt_start(nrows - 1)
+                                   + mv.get_run_len(nrows - 1);
+            tot_len = acc;
+            starts_ptr = nullptr;   // use mv.row_bwt_start on the fly
+        } else {
+            local_starts.resize(nrows + 1);
+            unsigned long long acc = 0;
+            for (unsigned long long i = 0; i < nrows; ++i) {
+                local_starts[i] = acc;
+                acc += mv.get_run_len(i);
+            }
+            local_starts[nrows] = acc;
+            tot_len = acc;
+            starts_ptr = local_starts.data();
         }
-        starts[nrows] = acc;
-        tot_len = acc;
         if (!cache_path.empty()) {
             std::ifstream f(cache_path, std::ios::binary);
             if (f) {
@@ -149,9 +165,12 @@ struct OwnSA {
             std::vector<unsigned int> table(tot_len);
             uint64_t idx = 0, off = 0;
             unsigned long long sa = tot_len;
+            auto rowstart = [&](uint64_t r) -> unsigned long long {
+                return starts_ptr ? starts_ptr[r] : mv.row_bwt_start(r);
+            };
             for (unsigned long long step = 0; step < tot_len; ++step) {
                 --sa;
-                unsigned long long p = starts[idx] + off;
+                unsigned long long p = rowstart(idx) + off;
                 if (sa == 0) { zero_row = idx; zero_pos = p; }
                 table[p] = static_cast<unsigned int>(sa);
                 mv.LF_move(off, idx);
@@ -167,18 +186,72 @@ struct OwnSA {
         // 4 B x tot_len = 11+ TB): collect rate-spaced samples DURING the
         // single LF-cycle walk, no full table.  Wrap-correct (Movi's own
         // sampler has the +tot_len wrap bug we documented).
+        // POC_WIN_SA_TEXT=PATH: also dump the substituted concatenated text
+        // in FORWARD order.  sa descends contiguously (tot_len-1 .. 0), so
+        // text[sa] = BWT char at the current position writes the file
+        // backward-sequentially (block-buffered).
+        std::ofstream text_out;
+        const char* text_path = getenv("POC_WIN_SA_TEXT");
+        const unsigned long long TBUF = 1ULL << 26;   // 64 MB blocks
+        std::vector<char> tblock;
+        unsigned long long tblock_base = 0;
+        if (text_path) {
+            text_out.open(text_path, std::ios::binary | std::ios::trunc);
+            if (!text_out) throw std::runtime_error("cannot open text dump " + std::string(text_path));
+            text_out.seekp(static_cast<std::streamoff>(tot_len - 1));
+            text_out.write("\0", 1);
+            tblock.assign(TBUF, 0);
+            tblock_base = ((tot_len - 1) / TBUF) * TBUF;
+        }
+        auto text_put = [&](unsigned long long sa, char c) {
+            if (!text_out.is_open()) return;
+            unsigned long long b = (sa / TBUF) * TBUF;
+            if (b != tblock_base) {
+                text_out.seekp(static_cast<std::streamoff>(tblock_base));
+                text_out.write(tblock.data(), static_cast<std::streamsize>(
+                    std::min<unsigned long long>(TBUF, tot_len - tblock_base)));
+                tblock_base = b;
+            }
+            tblock[sa - tblock_base] = c;
+        };
         uint64_t idx = 0, off = 0;
         unsigned long long sa = tot_len;
+        auto rowstart = [&](uint64_t r) -> unsigned long long {
+            return starts_ptr ? starts_ptr[r] : mv.row_bwt_start(r);
+        };
         sample.assign(static_cast<size_t>(tot_len / rate) + 1, 0);
+        unsigned long long last_report = 0;
         for (unsigned long long step = 0; step < tot_len; ++step) {
             --sa;
-            unsigned long long p = starts[idx] + off;
+            unsigned long long p = rowstart(idx) + off;
             if (sa == 0) { zero_row = idx; zero_pos = p; }
             if (p % rate == 0) sample[p / rate] = sa;
+            if (text_out.is_open()) text_put(sa, mv.get_char(idx));
+            if (step - last_report >= 10000000000ULL) {
+                last_report = step;
+                fprintf(stderr, "walk step=%llu/%llu (%.1f%%) idx=%llu off=%llu\n",
+                        step, tot_len, 100.0 * step / tot_len,
+                        (unsigned long long)idx, (unsigned long long)off);
+                fflush(stderr);
+            }
+            if (idx >= nrows) {
+                fprintf(stderr, "row out of range at step %llu: idx=%llu >= nrows=%llu\n",
+                        step, (unsigned long long)idx, nrows);
+                fflush(stderr);
+                throw std::runtime_error("LF_move produced out-of-range row");
+            }
             mv.LF_move(off, idx);
         }
         if (idx != 0 || off != 0)
             throw std::runtime_error("LF cycle did not close; index inconsistent");
+        if (text_out.is_open()) {
+            text_out.seekp(static_cast<std::streamoff>(tblock_base));
+            text_out.write(tblock.data(), static_cast<std::streamsize>(
+                std::min<unsigned long long>(TBUF, tot_len - tblock_base)));
+            text_out.flush();
+            if (!text_out) throw std::runtime_error("text dump write failed");
+            std::cerr << "text dump written: " << text_path << "\n";
+        }
         full = false;
         if (!cache_path.empty()) save(cache_path, false);
     }
@@ -240,6 +313,18 @@ struct Judge {
     std::vector<Seq>& ref;
     std::string name, guide, requested_pam; char strand;
     int maxmm; double fraction;
+    // distributed-index mode (POC_WIN_DIST=1): the concatenated text holds
+    // [record, record_rev_comp] pairs (932 docs for 466 entries).  A
+    // candidate from an even doc is a '+' hit on entry d/2; from an odd doc
+    // a '-' hit on entry d/2 (the rc record carries comp(reverse(text)), so
+    // matching the plain guide against it is the '-' alignment; ops
+    // positions are unchanged by the complement).  The recheck for the '-'
+    // case mirrors the byte-reversed-corpus '-' recheck verbatim.
+    bool dist = false;
+    const std::vector<std::vector<std::pair<unsigned long long, unsigned long long>>>* nruns = nullptr;
+    const char* subst_base = nullptr;          // mmap of subst.dump
+    const std::vector<unsigned long long>* entry_lengths = nullptr;   // per entry
+    const std::vector<unsigned long long>* entry_prefix = nullptr;    // per doc
     long long rechecks = 0;
     double verify_ns = 0, output_ns = 0;
     std::map<std::tuple<std::string, char, size_t>, Hit> hits;
@@ -247,6 +332,133 @@ struct Judge {
     bool fraction_ok(int matches) const {
         return (float(matches) / float(guide.size()) * 100.0f)
                >= (float(fraction) * 100.0f);
+    }
+
+    // distributed-index recheck: doc d, match start y (0-based within the
+    // doc), span/ins/del from the DFS, ops in the DFS's window order.
+    // Raw sequence = substituted text (mmap) with Ns restored from the
+    // per-entry N-run overlay.  Doc base offsets come from entry_prefix.
+    void recheck_dist(size_t d, unsigned long long y, int span, int ins,
+                      int del, const std::string& ops) {
+        ++rechecks;
+        double t0 = now_ns();
+        size_t entry = d / 2;
+        bool is_rc = (d & 1) != 0;
+        unsigned long long L = (*entry_lengths)[entry];
+        do {
+            // bounds: the DFS matched span+3 chars starting at y
+            if (y + static_cast<unsigned long long>(span) + 3 > L) break;
+            size_t wstart = is_rc
+                ? static_cast<size_t>(L - (y + span))   // forward window start
+                : static_cast<size_t>(y);
+            char strand_c = is_rc ? '-' : '+';
+            const char* st = subst_base;
+            unsigned long long doc_base = (*entry_prefix)[d];
+            unsigned long long woff = is_rc
+                ? doc_base + (L - (y + span))            // forward window start
+                : doc_base + y;
+            // build the raw window (forward orientation, span chars)
+            std::string tgt;
+            tgt.reserve(span);
+            const auto& runs = (*nruns)[entry];
+            size_t ri = 0;
+            for (int j = 0; j < span; ++j) {
+                unsigned long long pos = is_rc
+                    ? (L - 1 - (y + j))                  // rc char j -> fw pos
+                    : (y + j);
+                char c = st[doc_base + (is_rc ? (L - 1 - (y + j)) : (y + j))];
+                // restore Ns
+                while (ri < runs.size() && runs[ri].first + runs[ri].second <= pos) ++ri;
+                if (ri < runs.size() && pos >= runs[ri].first
+                    && pos < runs[ri].first + runs[ri].second) c = 'N';
+                if (is_rc) c = comp(c);
+                tgt += c;
+            }
+            // PAM: '+' -> forward [wstart+span, +3); '-' -> forward
+            // [wstart-3, wstart) revcomp'd
+            std::string pam;
+            if (!is_rc) {
+                if (wstart + span + 3 > L) break;
+                for (int j = 0; j < 3; ++j) {
+                    unsigned long long pos = wstart + span + j;
+                    char c = st[doc_base + pos];
+                    const auto& rr = runs;
+                    size_t k = 0;
+                    while (k < rr.size() && rr[k].first + rr[k].second <= pos) ++k;
+                    if (k < rr.size() && pos >= rr[k].first
+                        && pos < rr[k].first + rr[k].second) c = 'N';
+                    pam += c;
+                }
+            } else {
+                if (wstart < 3) break;
+                std::string tmp;
+                for (int j = 0; j < 3; ++j) {
+                    unsigned long long pos = wstart - 3 + j;
+                    char c = st[doc_base + pos];
+                    const auto& rr = runs;
+                    size_t k = 0;
+                    while (k < rr.size() && rr[k].first + rr[k].second <= pos) ++k;
+                    if (k < rr.size() && pos >= rr[k].first
+                        && pos < rr[k].first + rr[k].second) c = 'N';
+                    tmp += c;
+                }
+                std::reverse(tmp.begin(), tmp.end());
+                for (char& c : tmp) c = comp(c);
+                pam = tmp;
+            }
+            if (pam.find_first_not_of("ACGT") != std::string::npos) break;
+            if (pam.size() != 3 || pam[1] != requested_pam[0]
+                || pam[2] != requested_pam[1]
+                || std::string("ACGT").find(pam[0]) == std::string::npos)
+                break;
+            // N inside the window is allowed (recheck counts it as a
+            // mismatch via the column comparison below)
+            size_t gi = 0, ti = 0; int true_mm = 0, true_matches = 0;
+            bool valid = true; std::string true_ops;
+            for (char op : ops) {
+                if (op == 'I') {
+                    if (gi >= guide.size()) { valid = false; break; }
+                    ++gi; true_ops += 'I';
+                } else if (op == 'D') {
+                    if (ti >= tgt.size()) { valid = false; break; }
+                    ++ti; true_ops += 'D';
+                } else {
+                    if (gi >= guide.size() || ti >= tgt.size()) { valid = false; break; }
+                    bool same = guide[gi] == tgt[ti];
+                    true_ops += same ? '=' : 'X';
+                    true_matches += same ? 1 : 0;
+                    true_mm += same ? 0 : 1;
+                    ++gi; ++ti;
+                }
+            }
+            if (!valid || gi != guide.size() || ti != tgt.size()
+                || true_mm > maxmm || true_matches == 0
+                || !fraction_ok(true_matches))
+                break;
+            Hit h{name, std::to_string(entry), runlen(true_ops), pam, strand_c,
+                  fstart_abs(entry, wstart), fstart_abs(entry, wstart) + span,
+                  is_rc ? fstart_abs(entry, wstart)
+                        : fstart_abs(entry, wstart) + span,
+                  true_mm, ins, del, true_matches};
+            auto key = std::make_tuple(h.contig, h.strand, h.anchor);
+            auto it = hits.find(key);
+            bool store = it == hits.end()
+                || std::make_tuple(true_mm + ins + del, true_mm, h.cigar, h.start)
+                   < std::make_tuple(it->second.mm + it->second.ins + it->second.del,
+                                     it->second.mm, it->second.cigar, it->second.start);
+            if (store) {
+                double to = now_ns();
+                hits[key] = h;
+                output_ns += now_ns() - to;
+            }
+        } while (false);
+        verify_ns += now_ns() - t0;
+    }
+
+    // entry-relative position -> concatenated-subst position of the entry's
+    // FORWARD record (for output coordinates)
+    unsigned long long fstart_abs(size_t entry, size_t wstart) const {
+        return (*entry_prefix)[entry * 2] + wstart;
     }
 
     void recheck(size_t contig, size_t wstart, int span, int ins, int del,
@@ -564,10 +776,11 @@ int main(int argc, char** argv) {
             opt.set_use_separators(false);
             MoveStructure mv(&opt);
             mv.deserialize();
+            bool have_all_p = false;
             {   // the distributed index ships without ssa.movi; we build our
                 // own table, so Movi's sampled SA is optional here
                 std::ifstream ssa(std::string(sa_only) + "/ssa.movi", std::ios::binary);
-                if (ssa) mv.deserialize_sampled_SA();
+                if (ssa) { mv.deserialize_sampled_SA(); have_all_p = true; }
                 else std::cerr << "no ssa.movi; skipping (OwnSA builds its own)\n";
             }
             OwnSA sa;
@@ -576,7 +789,7 @@ int main(int argc, char** argv) {
             const char* cache = getenv("POC_WIN_SA_CACHE");
             std::string cp = cache ? std::string(cache)
                                    : std::string(sa_only) + "/ownsa.bin";
-            sa.build(mv, cp);
+            sa.build(mv, cp, have_all_p);
             std::cerr << "ownsa built: tot_len=" << sa.tot_len
                       << " full=" << sa.full
                       << " wall=" << (now_ns() - t0) / 1e9 << "s\n";
