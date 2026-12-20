@@ -40,6 +40,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <cerrno>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <sstream>
@@ -105,6 +106,13 @@ struct OwnSA {
     unsigned long long tot_len = 0;
     uint64_t zero_row = 0;
     unsigned long long zero_pos = 0;
+    // row starts owned by this table (needed when the structure's all_p is
+    // not populated -- ssa-less indexes); locate() uses these
+    std::vector<unsigned long long> own_starts;
+    bool use_own_starts = false;
+    unsigned long long rowstart(MoveStructure& mv, uint64_t r) const {
+        return use_own_starts ? own_starts[r] : mv.row_bwt_start(r);
+    }
 
     void build(MoveStructure& mv, const std::string& cache_path = {},
                bool have_all_p = false) {
@@ -113,23 +121,22 @@ struct OwnSA {
         // locally (8 B/row transient; required for ssa-less indexes like
         // the distributed one).
         unsigned long long nrows = mv.num_rows();
-        std::vector<unsigned long long> local_starts;
         const unsigned long long* starts_ptr = nullptr;
         if (have_all_p) {
-            unsigned long long acc = mv.row_bwt_start(nrows - 1)
-                                   + mv.get_run_len(nrows - 1);
-            tot_len = acc;
-            starts_ptr = nullptr;   // use mv.row_bwt_start on the fly
+            tot_len = mv.row_bwt_start(nrows - 1) + mv.get_run_len(nrows - 1);
+            starts_ptr = nullptr;
+            use_own_starts = false;
         } else {
-            local_starts.resize(nrows + 1);
+            own_starts.resize(nrows + 1);
             unsigned long long acc = 0;
             for (unsigned long long i = 0; i < nrows; ++i) {
-                local_starts[i] = acc;
+                own_starts[i] = acc;
                 acc += mv.get_run_len(i);
             }
-            local_starts[nrows] = acc;
+            own_starts[nrows] = acc;
             tot_len = acc;
-            starts_ptr = local_starts.data();
+            starts_ptr = own_starts.data();
+            use_own_starts = true;
         }
         if (!cache_path.empty()) {
             std::ifstream f(cache_path, std::ios::binary);
@@ -165,12 +172,10 @@ struct OwnSA {
             std::vector<unsigned int> table(tot_len);
             uint64_t idx = 0, off = 0;
             unsigned long long sa = tot_len;
-            auto rowstart = [&](uint64_t r) -> unsigned long long {
-                return starts_ptr ? starts_ptr[r] : mv.row_bwt_start(r);
-            };
             for (unsigned long long step = 0; step < tot_len; ++step) {
                 --sa;
-                unsigned long long p = rowstart(idx) + off;
+                unsigned long long p = starts_ptr ? starts_ptr[idx] : mv.row_bwt_start(idx);
+                p += off;
                 if (sa == 0) { zero_row = idx; zero_pos = p; }
                 table[p] = static_cast<unsigned int>(sa);
                 mv.LF_move(off, idx);
@@ -216,14 +221,11 @@ struct OwnSA {
         };
         uint64_t idx = 0, off = 0;
         unsigned long long sa = tot_len;
-        auto rowstart = [&](uint64_t r) -> unsigned long long {
-            return starts_ptr ? starts_ptr[r] : mv.row_bwt_start(r);
-        };
         sample.assign(static_cast<size_t>(tot_len / rate) + 1, 0);
         unsigned long long last_report = 0;
         for (unsigned long long step = 0; step < tot_len; ++step) {
             --sa;
-            unsigned long long p = rowstart(idx) + off;
+            unsigned long long p = (starts_ptr ? starts_ptr[idx] : mv.row_bwt_start(idx)) + off;
             if (sa == 0) { zero_row = idx; zero_pos = p; }
             if (p % rate == 0) sample[p / rate] = sa;
             if (text_out.is_open()) text_put(sa, mv.get_char(idx));
@@ -273,7 +275,7 @@ struct OwnSA {
     }
 
     unsigned long long locate(MoveStructure& mv, uint64_t row, uint64_t off) const {
-        unsigned long long p = mv.row_bwt_start(row) + off;
+        unsigned long long p = rowstart(mv, row) + off;
         if (full) return sa_full[p];
         unsigned long long dist = 0;
         bool wrapped = false;
@@ -789,6 +791,184 @@ int main(int argc, char** argv) {
             const char* cache = getenv("POC_WIN_SA_CACHE");
             std::string cp = cache ? std::string(cache)
                                    : std::string(sa_only) + "/ownsa.bin";
+            int sa_threads = 1;
+            { const char* e = getenv("POC_WIN_SA_THREADS"); if (e) sa_threads = std::max(1, atoi(e)); }
+            if (sa_threads > 1) {
+                // Parallel LF-cycle walk via arc partitioning.
+                // The cycle visits BWT positions in LF order; SA decreases by
+                // exactly 1 per step; SA[position 0] = TOT-1 (validated).
+                // W walkers start at W BWT positions; each walks its cycle
+                // arc until it reaches another walker's start; arcs tile the
+                // cycle.  SA constants resolve by chaining
+                // SA[stop] = SA[start] - arc_len from the anchor SA[0]=TOT-1.
+                // Samples: rate-spaced (position, relative sa) pairs, rebased
+                // after the chain and written into one ownsa.bin.
+                double tw = now_ns();
+                unsigned long long nrows = mv.num_rows();
+                std::vector<unsigned long long> starts(nrows + 1);
+                {
+                    unsigned long long acc = 0;
+                    for (unsigned long long i = 0; i < nrows; ++i) {
+                        starts[i] = acc;
+                        acc += mv.get_run_len(i);
+                    }
+                    starts[nrows] = acc;
+                }
+                unsigned long long TOT = starts[nrows];
+                sa.tot_len = TOT;
+                sa.full = false;
+                size_t nsamp = static_cast<size_t>(TOT / sa.rate) + 1;
+                const size_t HDR = 4 + 4 * 8 + 4;
+                std::cerr << "parallel SA walk (arcs): tot_len=" << TOT
+                          << " workers=" << sa_threads << "\n";
+                std::vector<unsigned long long> qstart(static_cast<size_t>(sa_threads));
+                for (int w = 0; w < sa_threads; ++w)
+                    qstart[static_cast<size_t>(w)] =
+                        (w == 0) ? 0ULL : (TOT / static_cast<unsigned long long>(sa_threads))
+                                          * static_cast<unsigned long long>(w);
+                std::unordered_map<unsigned long long, int> start_of;
+                for (int w = 0; w < sa_threads; ++w)
+                    start_of[qstart[static_cast<size_t>(w)]] = w;
+                struct ArcResult {
+                    unsigned long long steps = 0;
+                    int stopped_at = -1;
+                    unsigned long long zero_pos = 0;   // SA==0 position ('$' cell)
+                    uint64_t zero_row = 0;
+                    bool saw_dollar = false;
+                    std::vector<std::pair<unsigned long long, unsigned long long>>
+                        samples;   // (bwt position, relative sa = steps from q)
+                };
+                std::vector<ArcResult> arcs(static_cast<size_t>(sa_threads));
+                std::vector<std::thread> workers;
+                std::mutex errmu;
+                std::atomic<int> failures(0);
+                std::atomic<unsigned long long> steps_done(0);
+                for (int w = 0; w < sa_threads; ++w) {
+                    workers.emplace_back([&, w]() {
+                        try {
+                            unsigned long long q = qstart[static_cast<size_t>(w)];
+                            size_t lo = 0, hi = static_cast<size_t>(nrows);
+                            while (lo + 1 < hi) {
+                                size_t mid = (lo + hi) / 2;
+                                if (starts[mid] <= q) lo = mid; else hi = mid;
+                            }
+                            uint64_t row = static_cast<uint64_t>(lo);
+                            uint64_t off = static_cast<uint64_t>(q - starts[lo]);
+                            ArcResult& A = arcs[static_cast<size_t>(w)];
+                            unsigned long long rel = 0;
+                            for (;;) {
+                                unsigned long long p = starts[row] + off;
+                                auto it = start_of.find(p);
+                                if (rel > 0 && it != start_of.end()
+                                    && it->second != w) {
+                                    A.stopped_at = it->second;
+                                    break;
+                                }
+                                if (p % sa.rate == 0)
+                                    A.samples.emplace_back(p, rel);
+                                if (!A.saw_dollar && mv.get_char(row) == '$') {
+                                    // the unique '$' BWT cell: SA == 0 here
+                                    A.saw_dollar = true;
+                                    A.zero_pos = p;
+                                    A.zero_row = row;
+                                }
+                                ++rel;
+                                if (rel >= TOT) { A.stopped_at = -2; break; }
+                                mv.LF_move(off, row);
+                                if (row == 0 && off == 0) { A.stopped_at = -2; break; }
+                            }
+                            A.steps = rel;
+                            steps_done.fetch_add(rel);
+                        } catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> lk(errmu);
+                            std::cerr << "walker " << w << " failed: " << e.what() << "\n";
+                            ++failures;
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
+                if (failures != 0)
+                    throw std::runtime_error("parallel SA walk had failures");
+                std::cerr << "walk done: steps=" << steps_done.load()
+                          << " wall=" << (now_ns() - tw) / 1e9 << "s\n";
+                // ---- chain resolution ----
+                // SA[q_w] - steps_w = SA[q_stopped_at]  (mod TOT)
+                std::vector<unsigned long long> sa_at(static_cast<size_t>(sa_threads), 0);
+                std::vector<char> resolved(static_cast<size_t>(sa_threads), 0);
+                resolved[0] = 1; sa_at[0] = TOT - 1;    // anchor: SA[0] = TOT-1
+                // build edges: w -> stopped_at with weight steps_w
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    for (int w = 0; w < sa_threads; ++w) {
+                        auto& A = arcs[static_cast<size_t>(w)];
+                        if (resolved[static_cast<size_t>(w)]
+                            && A.stopped_at >= 0
+                            && !resolved[static_cast<size_t>(A.stopped_at)]) {
+                            sa_at[static_cast<size_t>(A.stopped_at)] =
+                                (sa_at[static_cast<size_t>(w)] + TOT
+                                 - (A.steps % TOT)) % TOT;
+                            resolved[static_cast<size_t>(A.stopped_at)] = 1;
+                            progress = true;
+                        }
+                        // reverse edge: if the target is resolved, the source is too
+                        if (!resolved[static_cast<size_t>(w)]
+                            && A.stopped_at >= 0
+                            && resolved[static_cast<size_t>(A.stopped_at)]) {
+                            sa_at[static_cast<size_t>(w)] =
+                                (sa_at[static_cast<size_t>(A.stopped_at)] + A.steps) % TOT;
+                            resolved[static_cast<size_t>(w)] = 1;
+                            progress = true;
+                        }
+                    }
+                }
+                for (int w = 0; w < sa_threads; ++w)
+                    if (!resolved[static_cast<size_t>(w)])
+                        throw std::runtime_error("SA chain unresolved at walker "
+                                                 + std::to_string(w));
+                // sanity: total arc length must equal TOT
+                unsigned long long tot_steps = 0;
+                for (int w = 0; w < sa_threads; ++w)
+                    tot_steps += arcs[static_cast<size_t>(w)].steps;
+                if (tot_steps != TOT)
+                    throw std::runtime_error("arc lengths do not tile the cycle: "
+                                             + std::to_string(tot_steps)
+                                             + " != " + std::to_string(TOT));
+                // ---- wrap marker from the walker that saw '$' ----
+                unsigned long long zero_pos = 0; uint64_t zero_row = 0;
+                for (int w = 0; w < sa_threads; ++w) {
+                    auto& A = arcs[static_cast<size_t>(w)];
+                    if (A.saw_dollar) { zero_pos = A.zero_pos; zero_row = A.zero_row; }
+                }
+                if (!zero_pos)
+                    throw std::runtime_error("no walker saw the '$' cell");
+                // ---- write ownsa.bin (sampled) ----
+                std::ofstream out(cp, std::ios::binary | std::ios::trunc);
+                if (!out) throw std::runtime_error("cannot write " + cp);
+                char magic[4] = {'O','S','A','1'};
+                unsigned long long h[4] = { TOT, sa.rate, zero_row, zero_pos };
+                unsigned int ufull = 0;
+                out.write(magic, 4);
+                out.write(reinterpret_cast<const char*>(h), sizeof(h));
+                out.write(reinterpret_cast<const char*>(&ufull), 4);
+                std::vector<unsigned long long> sampbuf(nsamp, 0);
+                for (int w = 0; w < sa_threads; ++w) {
+                    auto& A = arcs[static_cast<size_t>(w)];
+                    unsigned long long base = sa_at[static_cast<size_t>(w)];
+                    for (auto& [p, rel] : A.samples) {
+                        unsigned long long sa_abs = (base + TOT - (rel % TOT)) % TOT;
+                        sampbuf[static_cast<size_t>(p / sa.rate)] = sa_abs;
+                    }
+                    A.samples.clear();
+                    A.samples.shrink_to_fit();
+                }
+                out.write(reinterpret_cast<const char*>(sampbuf.data()),
+                          static_cast<std::streamsize>(sampbuf.size() * 8));
+                out.close();
+                std::cerr << "ownsa (sampled, parallel) written: " << cp
+                          << " wall=" << (now_ns() - tw) / 1e9 << "s\n";
+                return 0;
+            }
             sa.build(mv, cp, have_all_p);
             std::cerr << "ownsa built: tot_len=" << sa.tot_len
                       << " full=" << sa.full
